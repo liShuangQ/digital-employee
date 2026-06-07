@@ -1,0 +1,72 @@
+{
+  // ============================================================
+  // 仓库路由表 (repos.jsonc)
+  // ============================================================
+  //
+  // 系统启动时优先加载此文件；若此文件不存在，则回退到 .env 中的
+  // REPO_PATH / WORKSPACE_BASE / BUSINESS_ID 作为单仓库模式。
+  //
+  // 多仓库路由
+  // ----------
+  // 当 repos 下配置了多个条目时，系统通过任务描述中的 @repo 约定
+  // 来决定使用哪个仓库。格式：
+  //
+  //   @repo: <repoId>
+  //
+  // 其中 <repoId> 对应 repos 对象中的 key。
+  // 若任务描述中未指定 @repo，将回退到 .env 单仓库模式。
+  //
+  // 子项目路由
+  // ----------
+  // 每个仓库可定义多个子项目 (subprojects)，系统通过任务描述中的
+  // @subproject 约定来决定使用哪个子项目。格式：
+  //
+  //   @subproject: <name>
+  //
+  // 若未指定 @subproject，则使用 default_subproject 字段对应的子项目。
+  //
+  // 字段说明
+  // ----------
+  //   path             — 本地 Git 仓库绝对路径（用于 git worktree 隔离创建工作区）
+  //   workspace_base   — 工作区基础目录（git worktree 和临时文件的存放路径）
+  //   default_branch   — 默认分支（可选，未配置时自动从仓库 HEAD 检测）
+//   subprojects      — 子项目映射，key 为子项目名称
+//     path           — 子项目在仓库中的相对路径（"." 表示仓库根目录）
+//     persona        — 人设文件名（如 CLAUDE.md），位于子项目 path 下
+  //   default_subproject — 未指定 @subproject 时默认使用的子项目名称
+  //
+  // ============================================================
+
+  "repos": {
+    "test": {
+      "path": "/Users/lishuangqi/myWork/MySelfProjects/llm-wiki-agent",
+      "workspace_base": "/Users/lishuangqi/Desktop/ai-robot-cache/llm-wiki-agent",
+      "default_branch": "robot",
+      "subprojects": {
+        "root": {
+          "path": ".",
+          "persona": "CLAUDE.md"
+        }
+      },
+      "default_subproject": "root"
+    }
+
+    // ── 新增仓库模板 ──────────────────────────────────────────
+    // "my-project": {
+    //   "path": "/path/to/your/repo",
+    //   "workspace_base": "/path/to/workspace-base/my-project",
+    //   "default_branch": "main",
+    //   "subprojects": {
+    //     "frontend": {
+    //       "path": "packages/frontend",
+    //       "persona": "CLAUDE.md"
+    //     },
+    //     "backend": {
+    //       "path": "packages/backend",
+    //       "persona": "CLAUDE.md"
+    //     }
+    //   },
+    //   "default_subproject": "frontend"
+    // }
+  }
+}

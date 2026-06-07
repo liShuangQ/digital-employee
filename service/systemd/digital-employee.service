@@ -1,0 +1,25 @@
+[Unit]
+Description=Digital Employee Scheduler
+After=network.target redis.service
+Wants=redis.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/node /opt/digital-employee/dist/index.js
+WorkingDirectory=/opt/digital-employee
+Restart=always
+RestartSec=5
+EnvironmentFile=/etc/digital-employee/env
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/data/workspaces /data/repos /tmp
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=digital-employee
+
+[Install]
+WantedBy=multi-user.target
