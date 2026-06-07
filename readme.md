@@ -192,6 +192,9 @@ digital-employee/
 
 ## 快速开始
 
+> 详细配置和部署说明请参阅 **[使用文档](docs/使用文档.md)**
+
+
 ### 环境要求
 
 - Node.js 24+
@@ -306,6 +309,12 @@ interface IAgentAdapter {
 | MVP 3 | Prometheus + Grafana 监控告警体系 | 规划中 |
 
 ---
+## 演示
+
+![演示01](./docs/img/01.png)
+
+![演示02](./docs/img/02.png)
+
 
 ## 许可证
 
