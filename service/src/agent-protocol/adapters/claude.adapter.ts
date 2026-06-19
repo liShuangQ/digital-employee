@@ -11,8 +11,7 @@ import type {
   HumanRequest,
 } from "../types.js";
 import { getConfig } from "../../config.js";
-
-const NEEDS_HUMAN_RE = /<<NEEDS_HUMAN>>\s*(?:\\n|\n)([\s\S]*?)<<END>>/;
+import { parseHumanRequest } from "../../needs-human.js";
 
 export class ClaudeAdapter implements IAgentAdapter {
   readonly name = "claude";
@@ -27,21 +26,18 @@ export class ClaudeAdapter implements IAgentAdapter {
   }
 
   buildSpawnConfig(opts: AdapterSpawnOptions): SpawnConfig {
-    // 统一策略：-p 只传短指令，完整 prompt 写入 prompt.md 文件（首次和恢复一样）
     const args: string[] = [
       "--dangerously-skip-permissions",
       "--max-turns",
       String(opts.maxSteps ?? this.getDefaultMaxSteps()),
     ];
 
-    // 仅当设置了预算上限时才添加 --max-budget-usd（0 = 不限制）
     if (opts.maxBudget && opts.maxBudget > 0) {
       args.push("--max-budget-usd", String(opts.maxBudget));
     }
 
     args.push("--verbose", "--output-format", "stream-json");
 
-    const promptFile = `${opts.workDir}/prompt.md`;
     const fullPrompt = opts.prompt;
     const shortInstruction = getConfig().promptShortInstruction;
     args.unshift("-p", shortInstruction);
@@ -50,7 +46,8 @@ export class ClaudeAdapter implements IAgentAdapter {
       command: "claude",
       args,
       inputMode: "arg",
-      promptFile,
+      // promptFile 由 worker 按 Agent 实际 cwd 统一决定（此处不设），
+      // 保证 Agent 在子项目子目录执行时也能读到 prompt.md。
       fullPrompt,
       env: {
         ...process.env as Record<string, string>,
@@ -66,9 +63,6 @@ export class ClaudeAdapter implements IAgentAdapter {
     for (const line of lines) {
       try {
         const obj = JSON.parse(line);
-        // Claude Code stream-json 实际输出格式：
-        // - type: "assistant" → message.content[] 中含 { type: "tool_use" } blocks
-        // - type: "user" → message.content[] 中含 { type: "tool_result" } blocks
         if (obj.type === "assistant" && Array.isArray(obj.message?.content)) {
           for (const block of obj.message.content) {
             if (block.type === "tool_use") turnsUsed++;
@@ -89,28 +83,25 @@ export class ClaudeAdapter implements IAgentAdapter {
       };
     }
 
+    // 正常退出后，一次性检测 NEEDS_HUMAN 哨兵块（复用 needs-human.ts 的 parseHumanRequest，DRY）。
+    // 注意：只在 exitCode == 0 时检测，避免进程异常退出时基于残缺输出误判。
+    const humanRequest = parseHumanRequest(raw);
+    if (humanRequest) {
+      return {
+        status: "needs_human",
+        output: raw,
+        humanRequest,
+        turnsUsed,
+        duration: 0,
+      };
+    }
+
     return { status: "done", output: raw, turnsUsed, duration: 0 };
   }
 
+  /** 从 Agent 输出中检测 NEEDS_HUMAN 信号（委托 parseHumanRequest，避免重复正则） */
   detectNeedsHuman(raw: string): HumanRequest | null {
-    const match = raw.match(NEEDS_HUMAN_RE);
-    if (!match) return null;
-
-    // stream-json 模式下，JSON 字符串内的换行符被转义为 \\n
-    // 归一化为真实换行符，以便后续解析
-    const content = match[1].trim().replace(/\\n/g, "\n");
-    const qMatch = content.match(/问题:\s*(.+)/);
-    const question = qMatch ? qMatch[1] : content.split("\n")[0];
-
-    const optMatch = content.match(/选项:\s*\n([\s\S]*?)$/);
-    const options = optMatch
-      ? optMatch[1]
-          .split("\n")
-          .filter((l) => l.trim().startsWith("-"))
-          .map((l) => l.trim().replace(/^-\s*/, ""))
-      : [];
-
-    return { question, options, rawBlock: match[0] };
+    return parseHumanRequest(raw);
   }
 
   getDefaultMaxSteps(): number {

@@ -10,6 +10,11 @@ export interface AppConfig {
   taskPlatformToken: string;
   taskPlatformAssignedTo: string;
   taskPlatformReviewer: string;
+  /** 失败/needs-human 时兜底指派的账号（对应 ai-robot 的 zentaoAssignee） */
+  taskPlatformAssignee: string;
+
+  // BullMQ 队列名（多实例可自定义，默认 "dev-tasks"）
+  queueName: string;
 
   // Redis
   redisHost: string;
@@ -114,6 +119,10 @@ export function getConfig(): AppConfig {
     taskPlatformToken: requireEnv("TASK_PLATFORM_TOKEN"),
     taskPlatformAssignedTo: optionalEnv("TASK_PLATFORM_ASSIGNED_TO", "数字员工"),
     taskPlatformReviewer: optionalEnv("TASK_PLATFORM_REVIEWER", ""),
+    taskPlatformAssignee: optionalEnv("TASK_PLATFORM_ASSIGNEE", ""),
+
+    // BullMQ 队列名：多实例共享同一 Redis DB 时需各配不同的队列名避免任务串扰
+    queueName: optionalEnv("QUEUE_NAME", "dev-tasks"),
 
     redisHost: optionalEnv("REDIS_HOST", "127.0.0.1"),
     redisPort: parseInt(optionalEnv("REDIS_PORT", "6379"), 10),

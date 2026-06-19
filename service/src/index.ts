@@ -19,8 +19,6 @@ import { initDb } from "./db.js";
 import { poolManager } from "./worktree-pool.js";
 import { loadRouteTable } from "./routing.js";
 
-const QUEUE_NAME = "dev-tasks";
-
 async function main(): Promise<void> {
   console.log("=".repeat(60));
   console.log("  数字员工调度服务 v0.1.0");
@@ -29,57 +27,57 @@ async function main(): Promise<void> {
   // 1. 校验配置
   validateConfig();
   const config = getConfig();
-  initLogger(config.logDir, config.logLevel);
-  console.log(`[main] config loaded: business=${config.businessId}`);
+  initLogger(config.logDir, config.logLevel, config.businessId);
+  console.log(`[main] 配置已加载: business=${config.businessId}`);
 
   // 2. 注册 Agent 适配器
   agentRegistry.register(new ClaudeAdapter());
-  console.log(`[main] agents registered: ${agentRegistry.list().join(", ")}`);
+  console.log(`[main] 已注册 Agent: ${agentRegistry.list().join(", ")}`);
 
   // 3. 验证 Agent 可用性
   const agentResults = await agentRegistry.validateAll();
   for (const r of agentResults) {
     if (!r.available) {
       console.error(
-        `[main] agent "${r.name}" not available: ${r.error ?? "not found"}`,
+        `[main] Agent "${r.name}" 不可用: ${r.error ?? "未找到"}`,
       );
     } else {
-      console.log(`[main] agent "${r.name}" available`);
+      console.log(`[main] Agent "${r.name}" 可用`);
     }
   }
 
   const claudeAvailable = agentResults.find((r) => r.name === "claude")?.available;
   if (!claudeAvailable) {
-    console.error("[main] FATAL: claude agent is not available, exiting");
+    console.error("[main] 致命错误: claude Agent 不可用，退出");
     process.exit(1);
   }
 
   // 4. 连接 Redis
   const redis = getRedis(config);
   await redis.ping();
-  console.log("[main] redis connected");
+  console.log("[main] Redis 已连接");
 
   // 4.5 初始化 SQLite
   initDb();
-  console.log("[main] sqlite initialized");
+  console.log("[main] SQLite 已初始化");
 
-  // 5. 禅道连通性检查
+  // 5. 任务平台连通性检查
   const taskClient = new TaskClient(config);
-  const taskPlatformOk = await taskClient.ping();
-  if (!taskPlatformOk) {
-    console.warn("[main] task platform API not reachable, will retry on poll");
+  const platformOk = await taskClient.ping();
+  if (!platformOk) {
+    console.warn("[main] 任务平台 API 不可达，轮询时将重试");
   } else {
-    console.log("[main] task platform API connected");
+    console.log("[main] 任务平台 API 已连接");
   }
 
   // 6. 初始化 Worktree Pool（在 Worker 启动前完成）
   const routeTable = loadRouteTable();
   await poolManager.init(routeTable, config.poolSize);
-  console.log("[main] worktree pool initialized");
+  console.log("[main] Worktree Pool 已初始化");
 
   // 7. 创建 BullMQ 队列
-  const queue = new Queue(QUEUE_NAME, { connection: getBullMqOpts(config) });
-  console.log(`[main] queue "${QUEUE_NAME}" ready`);
+  const queue = new Queue(config.queueName, { connection: getBullMqOpts(config) });
+  console.log(`[main] 队列 "${config.queueName}" 已就绪`);
 
   // 8. 启动 Worker
   const worker = new TaskWorker(config, taskClient);
@@ -98,7 +96,7 @@ async function main(): Promise<void> {
     const waitingIds = await getAllWaitingTaskIds();
     if (waitingIds.length > 0) {
       console.log(
-        `[main] recovered ${waitingIds.length} waiting tasks: ${waitingIds.join(", ")}`,
+        `[main] 恢复了 ${waitingIds.length} 个等待中的任务: ${waitingIds.join(", ")}`,
       );
     }
   } catch {
@@ -116,15 +114,15 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
 
-    console.log(`\n[main] received ${signal}, shutting down...`);
+    console.log(`\n[main] 收到 ${signal} 信号，正在关闭...`);
 
     // 停止接收新任务
     poller.stop();
 
     // 等待当前任务完成（最多 5 分钟）
-    console.log("[main] waiting for active tasks to complete...");
+    console.log("[main] 等待活跃任务完成...");
     const shutdownTimeout = setTimeout(() => {
-      console.log("[main] shutdown timeout, forcing exit");
+      console.log("[main] 关闭超时，强制退出");
       process.exit(1);
     }, 5 * 60 * 1000);
 
@@ -134,11 +132,11 @@ async function main(): Promise<void> {
       await queue.close();
       await closeRedis();
       clearTimeout(shutdownTimeout);
-      console.log("[main] shutdown complete");
+      console.log("[main] 关闭完成");
       process.exit(0);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      console.error(`[main] shutdown error: ${msg}`);
+      console.error(`[main] 关闭错误: ${msg}`);
       process.exit(1);
     }
   };
@@ -148,6 +146,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error("[main] fatal error:", err);
+  console.error("[main] 致命错误:", err);
   process.exit(1);
 });

@@ -38,6 +38,7 @@ export interface WaitingContext {
   history: QuestionReply[];// 累积的多轮 Q&A 历史
   createdAt: number;       // 等待标记创建时间戳(ms)，用于筛选此后的评论
   role: string;            // 任务角色，恢复时使用
+  branch: string;          // NEEDS_HUMAN 时 push 的 wip 分支名，resume 时 checkout 回去
 }
 
 export interface RedisConnectionOpts {
@@ -77,10 +78,10 @@ export function getRedis(config?: AppConfig): any {
   });
 
   instance.on("error", (err: Error) => {
-    console.error("[redis] connection error:", err.message);
+    console.error("[redis] 连接错误:", err.message);
   });
   instance.on("connect", () => {
-    console.log("[redis] connected");
+    console.log("[redis] 已连接");
   });
 
   redis = instance;
@@ -108,15 +109,37 @@ export function getBullMqOpts(config?: AppConfig) {
 
 // ── Atomic claim lock ──
 
-export async function claimTask(taskId: number): Promise<boolean> {
+/**
+ * 原子抢占锁。
+ * @param ttlSec 锁过期秒数。默认 30s；调用方可传更长的值（如 taskTimeoutMin*60）
+ *               以避免任务执行中被 poller 误判过期、重复入队。
+ */
+export async function claimTask(taskId: number, ttlSec: number = 30): Promise<boolean> {
   const r = getRedis();
   const result = await r.set(
     `claim:${taskId}`,
     String(Date.now()),
     "NX",
     "EX",
-    30,
+    ttlSec,
   );
+  return result === "OK";
+}
+
+// ── Terminal state idempotency ──
+
+/**
+ * 标记任务已进入终态（done/failed/timeout）。
+ *
+ * 用 SET NX（无 TTL，终态永久）实现幂等：同一 taskId 只能成功标记一次。
+ * 用于 worker.on("failed") / done 分支的禅道清理（改名/留言/指派），
+ * 防止 v1、v2 等多个 job 各自重试耗尽后重复留言+指派刷屏禅道。
+ *
+ * @returns true=首次标记成功（调用方应执行清理）；false=已被标记过（跳过清理）
+ */
+export async function markTaskFinalized(taskId: number): Promise<boolean> {
+  const r = getRedis();
+  const result = await r.set(`finalized:${taskId}`, String(Date.now()), "NX");
   return result === "OK";
 }
 
@@ -137,6 +160,7 @@ export async function setWaitingForHuman(
     history: JSON.stringify(context.history ?? []),
     createdAt: String(Date.now()),
     role: context.role ?? "dev",
+    branch: context.branch ?? "",
   });
 }
 
@@ -165,6 +189,7 @@ export async function getWaitingContext(
     history,
     createdAt: parseInt(data.createdAt ?? "0", 10),
     role: data.role ?? "dev",
+    branch: data.branch ?? "",
   };
 }
 

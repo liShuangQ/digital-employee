@@ -2,16 +2,29 @@
  * Worktree Pool — 预建 N 个 worktree slot 的生命周期管理
  *
  * 状态机: idle → acquire (in_use) → release (idle)
- *                     ↓
- *                lock (locked) → resume (in_use) → release (idle)
+ *
+ * NEEDS_HUMAN 时不锁 slot：worker 把半成品 commit+push 到任务分支后 release，
+ * 释放池子容量；人工指派回 AI 后 resume 走 acquire({resumeBranch}) 把同一条分支
+ * checkout 回来继续。多轮对话共用同一条 task-{role}-{taskId} 分支，代码自然累积。
  */
 
 import { execFile } from "child_process";
 import { existsSync, rmSync, mkdirSync } from "fs";
 import path from "path";
-import crypto from "crypto";
 import type { RouteTable } from "./routing.js";
 import { info, warn, debug } from "./logger.js";
+
+// ── 分支命名（确定性，多轮对话共用同一条分支） ──
+
+/**
+ * 任务分支名：task-{role}-{taskId 5位补零}
+ *
+ * NEEDS_HUMAN 的半成品和最终 done 结果都 push 到这同一条分支。
+ * 多轮对话 / BullMQ 重试共享同一分支，代码自然累积。
+ */
+export function taskBranch(role: string, taskId: number): string {
+  return `task-${role}-${String(taskId).padStart(5, "0")}`;
+}
 
 // ── 类型 ──
 
@@ -109,11 +122,11 @@ export class WorktreePool {
             id: i, dir, status: "idle", taskId: null, branch: null,
             repoPath: this.repoPath, lockedAt: null,
           });
-          info("pool", `slot ${i} reused existing worktree`, { dir });
+          info("pool", `slot ${i} 复用已有 worktree`, { dir });
           continue;
         }
         // Corrupted — clean up and rebuild
-        warn("pool", `slot ${i} has invalid worktree, rebuilding`, { dir });
+        warn("pool", `slot ${i} worktree 无效，正在重建`, { dir });
         rmSync(dir, { recursive: true, force: true });
       }
 
@@ -123,10 +136,10 @@ export class WorktreePool {
         id: i, dir, status: "idle", taskId: null, branch: null,
         repoPath: this.repoPath, lockedAt: null,
       });
-      info("pool", `slot ${i} created worktree`, { dir });
+      info("pool", `slot ${i} 已创建 worktree`, { dir });
     }
 
-    info("pool", `initialized`, {
+    info("pool", `已初始化`, {
       business: this.business,
       poolSize: this.poolSize,
       poolDir,
@@ -150,12 +163,12 @@ export class WorktreePool {
         // On a task branch — clean it up
         await this.runGit(["checkout", "--detach"], dir);
         await this.runGit(["branch", "-D", branch], dir).catch(() => {});
-        info("pool", `cleaned up leftover branch on init`, { dir, branch });
+         info("pool", `初始化时清理残留分支`, { dir, branch });
       }
       // Always clean untracked files
       await this.runGit(["clean", "-fdx"], dir).catch(() => {});
     } catch (err) {
-      warn("pool", `failed to reset worktree dir, will rebuild`, {
+       warn("pool", `重置 worktree 目录失败，将重建`, {
         dir,
         error: err instanceof Error ? err.message : String(err),
       });
@@ -163,33 +176,76 @@ export class WorktreePool {
     }
   }
 
-  // ── Acquire / Release / Lock / Resume ──
+  // ── Acquire / Release / Resume ──
 
-  /** Acquire a slot for a task. Blocks until one is free. */
-  async acquire(taskId: number, role: string, version: number): Promise<WorktreeSlot> {
+  /**
+   * Acquire a slot for a task. Blocks until one is free (with a hard timeout
+   * that acts as a deadlock backstop — see ACQUIRE_TIMEOUT_MS).
+   *
+   * @param opts.resumeBranch 若指定，且该分支在远端存在，则 checkout 复用它
+   *                          （用于 NEEDS_HUMAN 恢复，多轮对话共用同一条分支）。
+   *                          未指定时按 {role}/{taskId} 生成确定性正式分支名，
+   *                          远端不存在则从 defaultBranch 新建。
+   */
+  async acquire(
+    taskId: number,
+    role: string,
+    version: number,
+    opts?: { resumeBranch?: string },
+  ): Promise<WorktreeSlot> {
     let slot = this.slots.find((s) => s.status === "idle");
     if (!slot) {
-      await new Promise<void>((resolve) => this.waiters.push(resolve));
-      return this.acquire(taskId, role, version);
+      // 等待空闲 slot，带超时兜底：超时后 throw → BullMQ 重试，释放并发槽，
+      // 避免某个任务永久占住 Worker 并发槽形成死锁。
+      const ACQUIRE_TIMEOUT_MS = 9 * 60 * 60 * 1000; // 9h
+      const timer = setTimeout(() => {
+        // 超时唤醒（若仍无 idle slot，下方检查会 throw）
+        const idx = this.waiters.indexOf(noopResolve);
+        if (idx >= 0) this.waiters.splice(idx, 1);
+        noopResolve();
+      }, ACQUIRE_TIMEOUT_MS);
+      let noopResolve: () => void = () => {};
+      await new Promise<void>((resolve) => {
+        noopResolve = resolve;
+        this.waiters.push(resolve);
+      });
+      clearTimeout(timer);
+
+      slot = this.slots.find((s) => s.status === "idle");
+      if (!slot) {
+        throw new Error(
+          `acquire 等待 slot 超时 (${ACQUIRE_TIMEOUT_MS / 1000}s)，释放并发槽触发 BullMQ 重试`,
+        );
+      }
     }
 
     slot.status = "in_use";
     slot.taskId = taskId;
 
     try {
-      // Sync to latest main
       await this.runGit(["fetch", "origin"], slot.dir).catch(() => {});
-      await this.runGit(["checkout", "--detach", this.defaultBranch], slot.dir);
-      await this.runGit(["pull", "--ff-only", "origin", this.defaultBranch], slot.dir).catch(() => {});
-      await this.runGit(["clean", "-fdx"], slot.dir);
+      const branch = opts?.resumeBranch ?? taskBranch(role, taskId);
 
-      // Create task branch
-      const hex = crypto.randomBytes(2).toString("hex");
-      const branch = `task-${role}-${String(taskId).padStart(5, "0")}-${hex}-v${version}`;
-      await this.runGit(["checkout", "-b", branch], slot.dir);
+      // 分支在远端已存在 → checkout 复用（多轮对话 / BullMQ 重试 共用同一条分支）
+      // 不存在 → 从 defaultBranch 新建确定性分支
+      // 注意：ls-remote 的 pattern 是对 ref 全名做 fnmatch（末尾段通配），
+      // "task-dev-500136" 会误匹配 "feature/task-dev-500136" 等。必须加 refs/heads/
+      // 前缀做精确匹配，避免新任务误把别的同名后缀分支当成可复用分支。
+      const remoteExists = await this.runGit(
+        ["ls-remote", "--heads", "origin", `refs/heads/${branch}`], slot.dir,
+      ).then((out) => out.trim().length > 0).catch(() => false);
+
+      if (remoteExists) {
+        await this.runGit(["checkout", "-B", branch, `origin/${branch}`], slot.dir);
+      } else {
+        await this.runGit(["checkout", "--detach", this.defaultBranch], slot.dir);
+        await this.runGit(["pull", "--ff-only", "origin", this.defaultBranch], slot.dir).catch(() => {});
+        await this.runGit(["clean", "-fdx"], slot.dir);
+        await this.runGit(["checkout", "-b", branch], slot.dir);
+      }
 
       slot.branch = branch;
-      info("pool", `slot acquired`, { slotId: slot.id, taskId, branch, dir: slot.dir });
+       info("pool", `slot 已获取`, { slotId: slot.id, taskId, branch, dir: slot.dir, resumed: remoteExists });
     } catch (err) {
       // acquire failed — release slot back to idle
       slot.status = "idle";
@@ -207,14 +263,14 @@ export class WorktreePool {
       try {
         await this.runGit(["checkout", "--detach"], slot.dir);
       } catch (err) {
-        warn("pool", `checkout main failed during release`, {
+         warn("pool", `释放时 checkout main 失败`, {
           slotId: slot.id, error: err instanceof Error ? err.message : String(err),
         });
       }
       try {
         await this.runGit(["branch", "-D", slot.branch], slot.dir);
       } catch (err) {
-        debug("pool", `branch delete failed (may not exist)`, {
+         debug("pool", `分支删除失败（可能不存在）`, {
           slotId: slot.id, branch: slot.branch,
           error: err instanceof Error ? err.message : String(err),
         });
@@ -223,7 +279,7 @@ export class WorktreePool {
     try {
       await this.runGit(["clean", "-fdx"], slot.dir);
     } catch (err) {
-      debug("pool", `clean failed during release`, {
+       debug("pool", `释放时清理失败`, {
         slotId: slot.id, error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -237,32 +293,24 @@ export class WorktreePool {
     const next = this.waiters.shift();
     if (next) next();
 
-    info("pool", `slot released`, { slotId: slot.id });
+     info("pool", `slot 已释放`, { slotId: slot.id });
   }
 
-  /** Lock a slot for human review — no git operations. */
-  lock(slot: WorktreeSlot, taskId: number): void {
-    slot.status = "locked";
-    slot.taskId = taskId;
-    slot.lockedAt = Date.now();
-    info("pool", `slot locked`, { slotId: slot.id, taskId });
-  }
-
-  /** Resume a locked slot by taskId. Falls back to acquire if not found. */
-  async resume(taskId: number, role: string, version: number): Promise<WorktreeSlot> {
-    const slot = this.slots.find((s) => s.status === "locked" && s.taskId === taskId);
-    if (!slot) {
-      info("pool", `no locked slot for task ${taskId}, falling back to acquire`);
-      return this.acquire(taskId, role, version);
-    }
-
-    if (slot.branch) {
-      await this.runGit(["checkout", slot.branch], slot.dir);
-    }
-    slot.status = "in_use";
-    slot.lockedAt = null;
-    info("pool", `slot resumed`, { slotId: slot.id, taskId, branch: slot.branch });
-    return slot;
+  /**
+   * Resume a task by acquiring a fresh slot and checking out the previously
+   * pushed wip branch (read from Redis waiting:{taskId}.branch by the caller).
+   *
+   * Plan A 后不再有 locked 状态：NEEDS_HUMAN 会 push wip 分支后 release slot。
+   * 恢复时由 worker 读出 branch 名传入。此方法保留为 acquire 的薄封装，
+   * 兼容老的调用点（不传 branch = 全新分支）。
+   */
+  async resume(
+    taskId: number,
+    role: string,
+    version: number,
+    opts?: { resumeBranch?: string },
+  ): Promise<WorktreeSlot> {
+    return this.acquire(taskId, role, version, opts);
   }
 
   // ── Status ──
@@ -302,7 +350,7 @@ class PoolManager {
       );
       await pool.init();
       this.pools.set(repoConfig.path, pool);
-      info("pool-manager", `pool registered for repo "${repoId}"`, { repoPath: repoConfig.path });
+      info("pool-manager", `仓库 "${repoId}" 的 Pool 已注册`, { repoPath: repoConfig.path });
     }
   }
 

@@ -1,15 +1,15 @@
 /**
- * 任务状态机 — wait → doing → done
+ * 任务状态机 — wait → doing → done / closed / cancel
  */
 
-import type { TaskClient } from "./task-platform/client.js";
-
-type TaskStatus = "wait" | "doing" | "done";
+import type { TaskClient, TaskStatus } from "./task-platform/client.js";
 
 const VALID_TRANSITIONS: Record<string, TaskStatus[]> = {
   wait: ["doing"],
-  doing: ["done"],
-  done: [],
+  doing: ["done", "closed", "cancel"],
+  done: ["closed"],
+  closed: [],
+  cancel: [],
 };
 
 /** 校验状态流转是否合法 */
@@ -18,10 +18,11 @@ export function canTransition(from: string, to: string): boolean {
   return allowed ? allowed.includes(to as TaskStatus) : false;
 }
 
-/** 执行状态流转，调用禅道 API */
+/** 执行状态流转。currentName 参数为兼容签名保留，REST 客户端忽略它。 */
 export async function transition(
-  taskClient: TaskClient,
+  client: TaskClient,
   taskId: number,
+  currentName: string,
   from: string,
   to: string,
 ): Promise<void> {
@@ -31,5 +32,5 @@ export async function transition(
     );
   }
 
-  await taskClient.updateTaskStatus(taskId, to);
+  await client.updateTaskStatusPrefix(taskId, currentName, to as TaskStatus);
 }

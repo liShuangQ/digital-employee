@@ -59,8 +59,10 @@ export function loadRouteTable(): RouteTable | null {
         const raw = readFileSync(filePath, "utf-8");
         const stripped = stripJsoncComments(raw);
         return JSON.parse(stripped) as RouteTable;
-      } catch {
-        // 继续尝试下一个路径
+      } catch (e) {
+        // 配置文件存在但解析失败（如 JSON 语法错误、多余的尾逗号）。
+        // 直接抛出，避免被误报为"文件不存在或为空"，掩盖真正的问题。
+        throw new Error(`repos.jsonc 解析失败 (${filePath}): ${(e as Error).message}`);
       }
     }
   }
@@ -71,7 +73,7 @@ export function loadRouteTable(): RouteTable | null {
 /**
  * 从路由表解析工作区
  *
- * @param projectId  - 仓库/项目标识 (任务平台 project 字段 或 @repo 约定)
+ * @param projectId  - 仓库/项目标识 (禅道 project 字段 或 @repo 约定)
  * @param subproject - 子项目名 (@subproject 约定)
  * @param routeTable - 路由表 (loadRouteTable 返回)
  */
@@ -97,32 +99,58 @@ export function resolveWorkspace(
   }
 
   // 路由表不存在或 projectId 未匹配
+  if (!projectId) {
+    throw new Error(
+      `无法解析工作区: 任务描述缺少 @repo 约定（repos.jsonc 已配置但任务未指定 @repo）。请在任务描述中添加 "@repo: <repoId>"，@repo 对应 repos.jsonc 中 repos 的 key。`,
+    );
+  }
   throw new Error(
-    `无法解析工作区: repos.jsonc${routeTable ? " 中未找到" : " 不存在"} projectId="${projectId}"。请检查 config/repos.jsonc 配置。`
+    `无法解析工作区: repos.jsonc${routeTable ? " 中未找到" : " 不存在"} projectId="${projectId}"。请检查 config/repos.jsonc 配置。`,
   );
 }
 
 /**
  * 从任务描述中解析 @subproject 约定
  *
- * 支持格式:
+ * 支持格式（兼容全角符号与空格变体）:
  *   @subproject: frontend
  *   @subproject: frontend,backend  (多个子项目，逗号分隔)
+ *   ＠subproject：前端            (全角 ＠ 和 ：)
+ *   @subproject : frontend        (指令词与冒号间有空格)
  *
  * 返回子项目名或 undefined
  */
 export function parseSubprojectFromDesc(desc: string): string | undefined {
-  const match = desc.match(/@subproject:\s*([^\n,]+(?:,[^\n,]+)*)/i);
+  const match = desc.match(/[＠@]subproject\s*[：:]\s*([^\n,]+(?:,[^\n,]+)*)/i);
   return match ? match[1].trim() : undefined;
 }
 
 /**
  * 从任务描述中解析 @repo 约定
  *
- * 格式: @repo: bncp
+ * 支持格式（兼容全角符号与空格变体）:
+ *   @repo: bncp
+ *   ＠repo：bncp        (全角 ＠ 和 ：)
+ *   @repo : bncp        (指令词与冒号间有空格)
+ *
  * 返回仓库标识或 undefined
  */
 export function parseRepoFromDesc(desc: string): string | undefined {
-  const match = desc.match(/@repo:\s*([^\n]+)/i);
+  const match = desc.match(/[＠@]repo\s*[：:]\s*([^\n]+)/i);
+  return match ? match[1].trim() : undefined;
+}
+
+/**
+ * 从任务描述中解析 @call 约定（任务级指派人覆盖）
+ *
+ * 支持格式（兼容全角符号与空格变体）:
+ *   @call: zhangsan
+ *   ＠call：张三        (全角 ＠ 和 ：)
+ *   @call : zhangsan    (指令词与冒号间有空格)
+ *
+ * 返回指派人账号或 undefined（值为空时返回空串 ""，由调用方按 falsy 处理）
+ */
+export function parseCallFromDesc(desc: string): string | undefined {
+  const match = desc.match(/[＠@]call\s*[：:]\s*([^\n]+)/i);
   return match ? match[1].trim() : undefined;
 }
