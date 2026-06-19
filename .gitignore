@@ -2,6 +2,9 @@
 .workbuddy
 docs/数字员工技术方案.md
 
+# Task adapter runtime data (内存存储的附件物理文件)
+task-adapter/attachments/
+
 # Dependencies
 node_modules/
 

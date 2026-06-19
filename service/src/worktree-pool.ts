@@ -155,18 +155,37 @@ export class WorktreePool {
     }
   }
 
+  /**
+   * 硬重置一个 worktree 目录：丢弃所有本地修改 + 删未跟踪文件。
+   *
+   * 必须在任何 checkout 之前调用。原因：worker 执行任务时会往 worktree 写入
+   * prompt.md、agent-output.log（已跟踪文件的修改）以及 Agent 产出的代码（可能
+   * 是未跟踪文件）。这些残留会导致后续 checkout 失败（"local changes would be
+   * overwritten"）。`git clean -fdx` 只删未跟踪文件，删不掉已跟踪文件的修改，
+   * 所以必须先 `git reset --hard` 再 `clean`。
+   */
+  private async hardReset(dir: string): Promise<void> {
+    // reset --hard：丢弃已跟踪文件的修改（prompt.md / agent-output.log 等）
+    await this.runGit(["reset", "--hard"], dir).catch(() => {});
+    // clean -fdx：删未跟踪文件与目录（.ai-attachments、Agent 新建文件等）
+    await this.runGit(["clean", "-fdx"], dir).catch(() => {});
+  }
+
   /** Reset a worktree dir to clean main state (used during init for existing dirs) */
   private async resetSlotDir(dir: string): Promise<void> {
     try {
+      // 先丢弃所有本地修改（prompt.md/agent-output.log 等），否则 checkout 会因
+      // "local changes would be overwritten" 失败
+      await this.hardReset(dir);
       const branch = await this.runGit(["rev-parse", "--abbrev-ref", "HEAD"], dir);
-      if (branch && branch !== this.defaultBranch) {
-        // On a task branch — clean it up
+      if (branch && branch !== this.defaultBranch && branch !== "HEAD") {
+        // On a task branch — detach then delete it
         await this.runGit(["checkout", "--detach"], dir);
         await this.runGit(["branch", "-D", branch], dir).catch(() => {});
          info("pool", `初始化时清理残留分支`, { dir, branch });
       }
-      // Always clean untracked files
-      await this.runGit(["clean", "-fdx"], dir).catch(() => {});
+      // 再清一次（checkout 后可能有新文件）
+      await this.hardReset(dir);
     } catch (err) {
        warn("pool", `重置 worktree 目录失败，将重建`, {
         dir,
@@ -226,6 +245,23 @@ export class WorktreePool {
       await this.runGit(["fetch", "origin"], slot.dir).catch(() => {});
       const branch = opts?.resumeBranch ?? taskBranch(role, taskId);
 
+      // 冲突预清理：若目标分支已被另一个 slot 占用（同 taskId 的 BullMQ 重试场景，
+      // 上一次失败的 job 可能没跑完 release 就被重试，wt-0 仍 checkout 在 task 分支上），
+      // 先把那个占用 slot 复位（硬重置 + detached + 删本地分支），否则本 slot 的 checkout
+      // 会被 git worktree 独占机制拒绝（"already used by worktree at ..."）。
+      const owner = this.slots.find((s) => s !== slot && s.branch === branch);
+      if (owner) {
+        warn("pool", `目标分支已被 slot ${owner.id} 占用，先复位`, { branch, ownerSlot: owner.id, ownerDir: owner.dir });
+        await this.hardReset(owner.dir);
+        await this.runGit(["checkout", "--detach"], owner.dir).catch(() => {});
+        await this.runGit(["branch", "-D", branch], owner.dir).catch(() => {});
+        owner.branch = null;
+      }
+
+      // 本 slot checkout 前先硬重置，丢弃上一次任务残留的本地修改（prompt.md 等），
+      // 否则 checkout 会因 "local changes would be overwritten" 失败。
+      await this.hardReset(slot.dir);
+
       // 分支在远端已存在 → checkout 复用（多轮对话 / BullMQ 重试 共用同一条分支）
       // 不存在 → 从 defaultBranch 新建确定性分支
       // 注意：ls-remote 的 pattern 是对 ref 全名做 fnmatch（末尾段通配），
@@ -240,7 +276,6 @@ export class WorktreePool {
       } else {
         await this.runGit(["checkout", "--detach", this.defaultBranch], slot.dir);
         await this.runGit(["pull", "--ff-only", "origin", this.defaultBranch], slot.dir).catch(() => {});
-        await this.runGit(["clean", "-fdx"], slot.dir);
         // checkout -B（而非 -b）：即使本地残留同名分支（上次失败未清理）也能强制重置，
         // 避免 "a branch named 'xxx' already exists" 导致任务无法重试。
         await this.runGit(["checkout", "-B", branch], slot.dir);
@@ -262,6 +297,10 @@ export class WorktreePool {
   /** Release a slot: local cleanup only (remote branch preserved for review). */
   async release(slot: WorktreeSlot): Promise<void> {
     if (slot.branch) {
+      // 先硬重置丢弃任务产物（prompt.md/agent-output.log/Agent 代码修改），
+      // 否则 checkout --detach 会因 "local changes would be overwritten" 失败。
+      // 注意：done 分支的代码已 commit+push，reset --hard 只丢未提交的，不影响已提交成果。
+      await this.hardReset(slot.dir);
       try {
         await this.runGit(["checkout", "--detach"], slot.dir);
       } catch (err) {
@@ -278,13 +317,7 @@ export class WorktreePool {
         });
       }
     }
-    try {
-      await this.runGit(["clean", "-fdx"], slot.dir);
-    } catch (err) {
-       debug("pool", `释放时清理失败`, {
-        slotId: slot.id, error: err instanceof Error ? err.message : String(err),
-      });
-    }
+    await this.hardReset(slot.dir);
 
     slot.status = "idle";
     slot.taskId = null;

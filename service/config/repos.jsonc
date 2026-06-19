@@ -39,8 +39,8 @@
 
   "repos": {
     "test": {
-      "path": "/Users/xxx/myWork/MySelfProjects/llm-wiki-agent",
-      "workspace_base": "/Users/xxx/Desktop/ai-robot-cache/llm-wiki-agent",
+      "path": "/Users/lishuangqi/myWork/MySelfProjects/llm-wiki-agent",
+      "workspace_base": "/Users/lishuangqi/Desktop/ai-robot-cache/llm-wiki-agent",
       "default_branch": "robot",
       "subprojects": {
         "root": {

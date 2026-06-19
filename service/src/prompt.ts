@@ -82,10 +82,11 @@ export function buildInitialPrompt(
 
 ${attachmentBlock}${config.promptInitialInstruction}`;
 
-    // 注意：NEEDS_HUMAN 协议不再注入 prompt.md。
-    // 原因：Agent 用 Read 工具读 prompt.md 时，会连 NEEDS_HUMAN 格式块的行号前缀一起回显，
-    // 导致模型照抄格式说明触发误判。协议改由 -p 短指令（PROMPT_SHORT_INSTRUCTION）传递，
-    // 短指令是命令行参数，不经 Read 工具，无行号污染。
+    // 注意：NEEDS_HUMAN 协议不注入 prompt.md。
+    // 原因：Agent 用 Read 工具读 prompt.md 时，会连 NEEDS_HUMAN 格式说明的行号前缀
+    // （如 "35\t<每个问题占一行...>"）一起回显，导致模型照抄格式说明触发误判。
+    // 协议改由 -p 短指令（PROMPT_SHORT_INSTRUCTION）传递——短指令是命令行参数，
+    // 不经 Read 工具，无行号污染。
     return base;
 }
 

@@ -4,7 +4,7 @@
 
 import { Worker, type Job } from "bullmq";
 import { spawn, execFile, type ChildProcess } from "child_process";
-import { writeFileSync, existsSync } from "fs";
+import { writeFileSync } from "fs";
 import path from "path";
 import type { AppConfig } from "./config.js";
 import { agentRegistry } from "./agent-protocol/registry.js";
@@ -339,24 +339,19 @@ export class TaskWorker {
     // 3. 构造 prompt
     const task = await this.taskClient.getTask(taskId);
 
-    // 3.1 下载附件
+    // 3.1 下载附件（仅首次执行；resume 的 originalPrompt 已含附件段，不重复下载注入）
     // cwd = 子项目目录，附件相对路径需基于它计算（AI 的 cwd 在此）
     const cwdDir = route.subproject
       ? path.join(workDir, route.subproject.path)
       : workDir;
     let attachments: AttachmentResult[] = [];
-    // 首次执行：下载附件并注入 prompt 的附件段。
-    // resume（带 context）：originalPrompt 已含附件段，不重复注入；
-    //   但 release 时 git clean -fdx 会删掉 .ai-attachments，故目录不存在时需重新下载文件，
-    //   保证恢复执行时 Agent 仍能读取附件。
-    const attachDir = path.join(workDir, ".ai-attachments");
-    const shouldDownload = task.files && task.files.length > 0 && !existsSync(attachDir);
-    if (shouldDownload) {
-      attachments = await downloadAttachments(task.files!, workDir, taskId, this.taskClient);
+    if (!context && task.files && task.files.length > 0) {
+      attachments = await downloadAttachments(task.files, workDir, taskId, this.taskClient);
       // 将附件路径改为相对于 agent cwd（下载基于 workDir，但 AI 的 cwd 可能在子项目目录下）
+      const attachAbsBase = path.join(workDir, ".ai-attachments");
       for (const a of attachments) {
         if (a.ok) {
-          a.path = path.relative(cwdDir, path.join(attachDir, path.basename(a.path)));
+          a.path = path.relative(cwdDir, path.join(attachAbsBase, path.basename(a.path)));
         }
       }
       info("worker", `附件下载完成`, {
@@ -667,17 +662,22 @@ export class TaskWorker {
                warn("worker", `needs_human 添加备注失败，继续执行`, { taskId, error: err instanceof Error ? err.message : String(err) });
             }
 
-            // 2. 把任务指派离开 AI 账号（@call 覆盖优先，否则转交给 assignee/reviewer/人工处理）。
-            //    关键：必须让 assignedTo ≠ 数字员工账号，否则 poller 的"指派回 AI"检测会
-            //    立即误触发恢复（任务从未离开过 AI），形成 needs_human 死循环。
+            // 2. 指派给 ZENTAO_ASSIGNEE（@call 覆盖优先，失败降级）
             {
               const override = jobData.assignedToOverride;
-              const handoffTo = override || this.config.taskPlatformAssignee || this.config.taskPlatformReviewer || "人工处理";
-              try {
-                await retryAssignTo(this.taskClient, taskId, handoffTo);
-                info("worker", `needs_human 已转交给 ${handoffTo}，等待人工指派回 AI`, { taskId, handoffTo });
-              } catch (err) {
-                warn("worker", `needs_human 转交失败`, { taskId, handoffTo, error: err instanceof Error ? err.message : String(err) });
+              const assignee = this.config.taskPlatformAssignee;
+              if (override) {
+                try {
+                  await assignWithFallback(this.taskClient, taskId, override, assignee);
+                } catch (err) {
+                  warn("worker", `needs_human 指派失败（含降级）`, { taskId, error: err instanceof Error ? err.message : String(err) });
+                }
+              } else if (assignee) {
+                try {
+                  await retryAssignTo(this.taskClient, taskId, assignee);
+                } catch (err) {
+                  warn("worker", `needs_human 指派失败（重试后）`, { taskId, error: err instanceof Error ? err.message : String(err) });
+                }
               }
             }
 
