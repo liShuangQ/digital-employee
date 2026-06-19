@@ -12,8 +12,23 @@
  */
 
 import express from "express";
+import multer from "multer";
+import { existsSync, mkdirSync } from "fs";
 
 // ── 类型 ──
+
+interface ActionRecord {
+  actor: string;
+  action: string;
+  comment: string;
+  date: string;
+}
+
+interface TaskFile {
+  id: number;
+  name: string;
+  url: string;
+}
 
 interface Task {
   id: number;
@@ -28,6 +43,8 @@ interface Task {
   type: string;         // 任务类型，如 "开发"、"测试"、"需求分析"
   openedDate: string;
   lastEditedDate: string;
+  actions: ActionRecord[];   // 审计/操作时间线（评论 + 指派 + 状态变更）
+  files: TaskFile[];         // 附件列表
 }
 
 interface Comment {
@@ -44,18 +61,45 @@ const tasks = new Map<number, Task>();
 const comments = new Map<number, Comment[]>();
 let nextTaskId = 1;
 let nextCommentId = 1;
+let nextActionId = 1;
+let nextFileId = 1;
+// 附件元数据内存索引：fileId → { taskId, name, path }
+const fileMeta = new Map<number, { taskId: number; name: string; path: string }>();
+
+/** 追加一条操作记录到任务的 actions 时间线 */
+function appendAction(taskId: number, actor: string, action: string, comment: string): void {
+  const task = tasks.get(taskId);
+  if (!task) return;
+  task.actions.push({
+    actor: actor || ASSIGNED_TO,
+    action,
+    comment: comment ?? "",
+    date: now(),
+  });
+}
 
 // ── 配置 ──
 
 const PORT = parseInt(process.env.TASK_ADAPTER_PORT ?? "8123", 10);
 const API_TOKEN = process.env.TASK_ADAPTER_TOKEN ?? "test-token";
 const ASSIGNED_TO = process.env.TASK_ADAPTER_ASSIGNED_TO ?? "数字员工";
+const ATTACHMENTS_DIR = process.env.TASK_ADAPTER_ATTACHMENTS_DIR ?? "./attachments";
+if (!existsSync(ATTACHMENTS_DIR)) mkdirSync(ATTACHMENTS_DIR, { recursive: true });
 
 // ── Express ──
 
 const app = express();
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
+
+// multer 存储：附件落到 ATTACHMENTS_DIR，文件名带时间戳防冲突
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, ATTACHMENTS_DIR),
+    filename: (_req, file, cb) => cb(null, `${Date.now()}-${file.originalname}`),
+  }),
+  limits: { fileSize: 100 * 1024 * 1024 }, // 100MB
+});
 
 // Token 认证 — 仅保护 API 路由
 app.use("/api/*path", (req, res, next) => {
@@ -95,7 +139,7 @@ app.put("/api/tasks/:id", (req, res) => {
   const task = tasks.get(id);
   if (!task) { res.status(404).json({ error: "Task not found" }); return; }
 
-  const { status, title, desc, priority, assignedTo } = req.body;
+  const { status, title, desc, priority, assignedTo, account, comment } = req.body;
   if (status) task.status = status;
   if (title) task.title = title;
   if (desc) task.desc = desc;
@@ -103,7 +147,13 @@ app.put("/api/tasks/:id", (req, res) => {
   if (assignedTo) task.assignedTo = assignedTo;
   task.lastEditedDate = now();
 
-  console.log(`[api] PUT task #${id} status=${task.status}`);
+  // 追加操作记录：根据变更类型选择 action 标签
+  let actionLabel = "edited";
+  if (status) actionLabel = "status_changed";
+  else if (assignedTo) actionLabel = "assigned";
+  appendAction(id, account, actionLabel, comment ?? "");
+
+  console.log(`[api] PUT task #${id} status=${task.status} assignedTo=${task.assignedTo}`);
   res.json({ result: "success", data: task });
 });
 
@@ -133,8 +183,42 @@ app.post("/api/tasks/:id/comments", (req, res) => {
   if (!comments.has(id)) comments.set(id, []);
   comments.get(id)!.push(c);
 
+  // 镜像一条 commented action，让 actions 成为统一时间线（供 poller 检测人类回复）
+  appendAction(id, c.account, "commented", c.content);
+
   console.log(`[api] comment on #${id}: "${content.slice(0, 50)}${content.length > 50 ? "..." : ""}"`);
   res.json({ result: "success", data: c });
+});
+
+// POST /api/tasks/:id/files  （multipart 上传附件，Token 保护）
+app.post("/api/tasks/:id/files", upload.single("file"), (req, res) => {
+  const id = parseInt(req.params.id as string, 10);
+  if (!tasks.has(id)) { res.status(404).json({ error: "Task not found" }); return; }
+  if (!req.file) { res.status(400).json({ error: "file required" }); return; }
+
+  const fileId = nextFileId++;
+  const fileRecord: TaskFile = { id: fileId, name: req.file.originalname, url: `/api/files/${fileId}` };
+  const task = tasks.get(id)!;
+  task.files.push(fileRecord);
+  fileMeta.set(fileId, {
+    taskId: id,
+    name: req.file.originalname,
+    path: `${ATTACHMENTS_DIR}/${req.file.filename}`,
+  });
+
+  const account = req.body?.account as string | undefined;
+  appendAction(id, account ?? "", "uploaded", `上传附件 ${req.file.originalname}`);
+
+  console.log(`[api] uploaded file #${fileId} "${req.file.originalname}" to task #${id}`);
+  res.json({ result: "success", data: fileRecord });
+});
+
+// GET /api/files/:id  （下载附件，Token 保护）
+app.get("/api/files/:id", (req, res) => {
+  const fileId = parseInt(req.params.id, 10);
+  const meta = fileMeta.get(fileId);
+  if (!meta || !existsSync(meta.path)) { res.status(404).json({ error: "File not found" }); return; }
+  res.download(meta.path, meta.name);
 });
 
 // ── 内部端点（供管理页面使用，不走 token 认证） ──
@@ -157,6 +241,8 @@ app.post("/internal/tasks", (req, res) => {
     type: type ?? "开发",
     openedDate: now(),
     lastEditedDate: now(),
+    actions: [],
+    files: [],
   };
 
   tasks.set(task.id, task);
@@ -428,6 +514,10 @@ tbody tr:last-child td{border-bottom:none}
             <label>任务描述 <span style="font-weight:400;color:var(--text-tertiary)">&#8212; 使用 @repo / @subproject 指定目标仓库</span></label>
             <textarea id="taskDesc" placeholder="@repo: test&#10;@subproject: root&#10;&#10;具体任务内容..." required></textarea>
           </div>
+          <div class="form-group">
+            <label>附件 <span style="font-weight:400;color:var(--text-tertiary)">&#8212; 可选，支持多文件</span></label>
+            <input type="file" id="taskFiles" multiple>
+          </div>
           <div class="form-row-inline">
             <div class="form-group">
               <label>优先级</label>
@@ -571,7 +661,7 @@ document.getElementById('createForm').addEventListener('submit', async e => {
   e.preventDefault();
   const title = document.getElementById('taskTitle').value.trim();
   if (!title) return;
-  await fetch('/internal/tasks', {
+  const resp = await fetch('/internal/tasks', {
     method:'POST', headers:{'Content-Type':'application/json'},
     body:JSON.stringify({
       title,
@@ -582,6 +672,23 @@ document.getElementById('createForm').addEventListener('submit', async e => {
       status:'wait'
     })
   });
+  const data = await resp.json();
+  const newId = data.data.id;
+
+  // 上传附件（若有）
+  const filesInput = document.getElementById('taskFiles');
+  if (filesInput && filesInput.files && filesInput.files.length > 0) {
+    for (const f of filesInput.files) {
+      const fd = new FormData();
+      fd.append('file', f);
+      fd.append('account', '人工处理');
+      await fetch('/api/tasks/' + newId + '/files', {
+        method:'POST', headers:{Token:TOKEN}, body:fd
+      });
+    }
+    filesInput.value = '';
+  }
+
   document.getElementById('taskTitle').value = '';
   document.getElementById('taskDesc').value = DESC_TEMPLATE;
   closeModal();
