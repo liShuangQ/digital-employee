@@ -51,19 +51,23 @@
   ┌──── 空闲 ──────────────▶ 使用中 ─────────────┬──────▶ 完成/失败
   │    ▲                                         │              │
   │    │                            需要人工输入   │              │
+  │    │              (commit+push 半成品后)      │              │
   │    │                                         ▼              │
-  │    │                                       已锁定       归还槽位
-  │    │                                         │              │
-  │    │                     人类回复             │              ▼
-  │    └──── 归还 ◄─────── 恢复执行 ◄────────────┘            空闲
+  │    └──── 归还 ◄─────── 等待人工回复            归还槽位      │
+  │                          │                                   ▼
+  │              人类指派回 AI│                              空闲
+  │                          ▼
+  │                       恢复执行（重新获取槽位，checkout 回任务分支）
 ```
 
 | 操作 | 行为 | 触发时机 |
 |------|------|---------|
-| 获取（acquire） | 同步最新代码、清理工作区、创建任务分支 | Worker 取到新任务 |
-| 归还（release） | 切回主分支、删除本地分支、清理未跟踪文件 | 任务完成或失败 |
-| 锁定（lock） | 保留所有文件改动，标记槽位为已锁定 | 智能体发起 NEEDS\_HUMAN |
-| 恢复（resume） | 找到已锁定槽位、切回任务分支、写入新提示词 | 检测到人类回复 |
+| 获取（acquire） | 同步最新代码、硬重置工作区、创建/复用任务分支 | Worker 取到新任务 |
+| 归还（release） | 硬重置工作区、切回主分支、删除本地分支 | 任务完成或失败 |
+| NEEDS_HUMAN | commit+push 半成品到任务分支后归还槽位，释放池容量 | 智能体发起 NEEDS_HUMAN |
+| 恢复（resume） | 重新获取槽位、checkout 回任务分支、写入含历史对话的新提示词 | poller 检测到人类指派回 AI |
+
+> **NEEDS_HUMAN 不锁槽位**：半成品代码靠远端任务分支保存（多轮对话共用同一条 `task-{role}-{taskId}` 分支），等待人工回复时槽位立即归还，避免占住池容量。
 
 **池化设计优势：**
 
@@ -71,17 +75,17 @@
 |------|-------------|---------|
 | 任务启动开销 | 1-3 秒（创建 worktree） | ~0.5 秒（仅分支切换 + 清理） |
 | 磁盘占用 | 不确定，可能残留膨胀 | 固定 N × 仓库大小，可预测 |
-| 需人工输入时 | worktree 被删除，改动丢失 | 锁定槽位保留所有改动，恢复时继续 |
+| 需人工输入时 | worktree 被删除，改动丢失 | 半成品 commit+push 到任务分支，恢复时 checkout 回来继续 |
 | 并发控制 | 无硬限制 | 池大小决定并发上限 |
 | 磁盘清理 | 需要独立清理脚本 | 归还时自动处理 |
 
 ### 人机协作协议
 
-当 AI 智能体遇到无法自主解决的问题时，通过结构化的 `<<NEEDS_HUMAN>>...<<END>>` 协议暂停执行。系统会自动轮询任务平台评论接口检测人类回复，检测到后自动恢复执行，无需手动操作。
+当 AI 智能体遇到无法自主解决的问题时，通过结构化的 `<<NEEDS_HUMAN>>...<<END>>` 协议暂停执行。系统自动把任务转交给人类账号（`TASK_PLATFORM_ASSIGNEE`），在任务详情页结构化展示问题；人工在详情页"回复并指派回 AI"后，poller 检测到指派回 AI 账号即自动恢复执行。
 
 ### 可插拔任务源
 
-内置轻量级任务管理平台（含 Web 管理界面），开箱即用。也可改造 `task-adapter` 对接自有任务系统（Jira、GitHub Issues、飞书项目、禅道等），调度服务端无需任何改动。
+内置轻量级任务管理平台（含看板 + 任务详情 Web 页面），开箱即用。也可改造 `task-adapter`（只需替换 `store.ts` 数据源）对接自有任务系统（Jira、GitHub Issues、飞书项目、禅道等），调度服务端无需任何改动。
 
 ### 可插拔 AI 智能体
 
@@ -180,8 +184,19 @@ digital-employee/
 │   ├── personas/               # 角色人设（dev.md、qa.md、pm.md）
 │   └── package.json
 │
-├── task-adapter/               # 任务平台接入端
-│   ├── src/server.ts           # Express 服务（单文件，API + 管理页面）
+├── task-adapter/               # 任务平台接入端（管理页面 + REST API）
+│   ├── src/
+│   │   ├── server.ts           # Express 入口（装配路由 + 页面）
+│   │   ├── config.ts           # 环境变量配置（端口/Token/账号列表）
+│   │   ├── store.ts            # 内存存储（唯一可替换的数据源边界）
+│   │   ├── types.ts            # 共享类型（Task/Comment/ActionRecord）
+│   │   ├── routes/
+│   │   │   ├── api.ts          # REST API（Token 保护，字节级契约）
+│   │   │   └── internal.ts     # 管理端点（创建/删除/重置/账号）
+│   │   └── ui/
+│   │       ├── shared.ts       # CSS 主题 + 公共组件函数
+│   │       ├── board.ts        # 任务看板页（列表/过滤/统计/创建）
+│   │       └── detail.ts       # 任务详情页（NEEDS_HUMAN/结果/附件/时间线）
 │   └── package.json
 │
 └── docs/                       # 项目文档
@@ -207,22 +222,31 @@ digital-employee/
 cd task-adapter
 npm install
 npx tsx src/server.ts
-# 管理页面: http://localhost:8123
+# 看板页面: http://localhost:8123
+# 任务详情: http://localhost:8123/task/:id
 # REST API: http://localhost:8123/api/tasks
 # 认证令牌: test-token
 ```
 
 ### 2. 配置调度服务
 
-创建 `service/.env` 文件：
+`service/.env` 关键配置（完整说明见使用文档）：
 
 ```env
+# 任务平台（须与 task-adapter 的 TASK_ADAPTER_* 一致）
+TASK_PLATFORM_BASE_URL=http://localhost:8123
+TASK_PLATFORM_TOKEN=test-token
+TASK_PLATFORM_ASSIGNED_TO=数字员工
+# NEEDS_HUMAN 转交目标 + 完成后审查者（未配置会导致 needs_human 死循环）
+TASK_PLATFORM_ASSIGNEE=人工处理
+TASK_PLATFORM_REVIEWER=人工处理
+
+# Redis
 REDIS_HOST=127.0.0.1
 REDIS_PORT=6379
-TASK_ADAPTER_URL=http://localhost:8123
-TASK_ADAPTER_TOKEN=test-token
-WORKSPACE_ROOT=/path/to/your/code/workspace
-MAX_CONCURRENCY=4
+
+# 调度
+MAX_CONCURRENCY=2
 ```
 
 ### 3. 启动调度服务
@@ -230,15 +254,14 @@ MAX_CONCURRENCY=4
 ```bash
 cd service
 npm install
-source .env
-npx tsx src/index.ts
+./start.sh dev          # 开发模式（tsx 直接跑源码）
 # 运营面板: http://localhost:3001/panel
 # 日志文件: logs/digital-employee.log
 ```
 
 ### 4. 创建任务
 
-打开 http://localhost:8123 管理页面，创建一个任务并分配给数字员工。系统会自动拉取并开始执行。
+打开 http://localhost:8123 看板页面，创建任务（描述中用 `@repo: <repoId>` 指定目标仓库），分配给数字员工。系统会自动拉取并执行。执行中可在 http://localhost:3001/panel 查看实时状态，任务详情页查看 NEEDS_HUMAN 提问、执行结果、分支地址等。
 
 ---
 
@@ -257,7 +280,7 @@ npx tsx src/index.ts
 4. **Worker** 获取一个 worktree 槽位，启动 AI 智能体
 5. AI 智能体在隔离的 git worktree 中执行任务
 6. 完成后：`git commit` → `git push` → 指派审查者 → 在任务中添加评论
-7. 遇到 `NEEDS_HUMAN` 时：智能体发布结构化问题，系统轮询人类回复后自动恢复
+7. 遇到 `NEEDS_HUMAN` 时：智能体发布结构化问题 → commit+push 半成品到任务分支 → 转交给人类账号 → 人工在详情页"回复并指派回 AI" → poller 检测到指派回 AI 后自动恢复
 
 ---
 
@@ -265,8 +288,8 @@ npx tsx src/index.ts
 
 `task-adapter` 将调度服务与具体任务来源解耦。要对接 Jira、GitHub Issues、飞书项目、禅道等自有系统，只需：
 
-1. 修改 `task-adapter/src/server.ts`
-2. 将内存存储替换为对外部系统的 API 调用
+1. 替换 `task-adapter/src/store.ts`（数据源边界）：保持导出的函数签名不变，把内部 Map 换成对自有系统的 API 调用
+2. `routes/`、`ui/`、`service` 端均无需改动
 3. 确保以下 5 个 REST 接口的请求/响应格式保持一致
 
 | 接口 | 方法 | 用途 |
