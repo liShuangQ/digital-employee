@@ -241,7 +241,9 @@ export class WorktreePool {
         await this.runGit(["checkout", "--detach", this.defaultBranch], slot.dir);
         await this.runGit(["pull", "--ff-only", "origin", this.defaultBranch], slot.dir).catch(() => {});
         await this.runGit(["clean", "-fdx"], slot.dir);
-        await this.runGit(["checkout", "-b", branch], slot.dir);
+        // checkout -B（而非 -b）：即使本地残留同名分支（上次失败未清理）也能强制重置，
+        // 避免 "a branch named 'xxx' already exists" 导致任务无法重试。
+        await this.runGit(["checkout", "-B", branch], slot.dir);
       }
 
       slot.branch = branch;

@@ -95,6 +95,27 @@ function parseContentDisposition(header: string): string {
     return raw;
 }
 
+/**
+ * 把附件列表归一化为完整 URL 字符串数组。
+ * - 对象数组 [{id,name,url}]：取 url，相对路径补全 baseUrl
+ * - 字符串数组 [url]：原样返回
+ */
+function normalizeFiles(files: unknown, baseUrl: string): string[] {
+    if (!Array.isArray(files)) return [];
+    const base = baseUrl.replace(/\/+$/, "");
+    return files
+        .map((f) => {
+            if (typeof f === "string") return f;
+            // 对象形式：取 url 字段
+            const url = (f as any)?.url;
+            if (!url) return null;
+            // 相对路径（/api/files/xxx）补全为绝对 URL
+            if (/^https?:\/\//.test(url)) return url;
+            return `${base}${url.startsWith("/") ? "" : "/"}${url}`;
+        })
+        .filter((u): u is string => typeof u === "string");
+}
+
 // ── 客户端 ──
 
 export class TaskClient {
@@ -153,7 +174,9 @@ export class TaskClient {
             assignedTo: raw.assignedTo ?? "",
             priority: raw.priority ?? 3,
             desc: raw.desc ?? "",
-            files: Array.isArray(raw.files) ? raw.files : [],
+            // files 统一归一化为完整 URL 字符串数组（task-adapter 返回 {id,name,url} 对象数组，
+            // url 为相对路径 /api/files/:id，需拼上 baseUrl；兼容旧的字符串数组格式）
+            files: normalizeFiles(raw.files, this.baseUrl),
             type: raw.type,
             estimate: raw.estimate,
             consumed: raw.consumed,

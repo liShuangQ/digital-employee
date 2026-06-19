@@ -5,7 +5,16 @@
 import type { HumanRequest } from "./agent-protocol/types.js";
 import { getConfig } from "./config.js";
 
-const NEEDS_HUMAN_RE = /<<NEEDS_HUMAN>>\s*(?:\\n|\n)([\s\S]*?)<<END>>/;
+/**
+ * 匹配最后一个 <<NEEDS_HUMAN>>...<<END>> 块。
+ *
+ * 为什么取最后一个：Agent 可能在思考过程中先提及/演示 NEEDS_HUMAN 格式（解释性），
+ * 然后在最后才真正输出提问。取最后一个块能避免误匹配到前面的解释性内容。
+ *
+ * 实现：findLast 正则匹配所有块，取最后一个。ES2024 的 String.prototype.matchAll
+ * 遍历后取末尾，避免回溯歧义。
+ */
+const NEEDS_HUMAN_RE = /<<NEEDS_HUMAN>>[\s\S]*?<<END>>/g;
 
 /** 单个问题 + 选项 */
 interface QuestionItem {
@@ -34,13 +43,17 @@ function parseQuestionItems(content: string): QuestionItem[] {
   return items;
 }
 
-/** 从原始输出中解析 NEEDS_HUMAN 请求 */
+/** 从原始输出中解析 NEEDS_HUMAN 请求（取最后一个 <<NEEDS_HUMAN>>...<<END>> 块） */
 export function parseHumanRequest(raw: string): HumanRequest | null {
-  const match = raw.match(NEEDS_HUMAN_RE);
-  if (!match) return null;
+  // 取所有匹配块中的最后一个（Agent 可能先演示格式，最后才真正提问）
+  const matches = [...raw.matchAll(NEEDS_HUMAN_RE)];
+  if (matches.length === 0) return null;
+  const match = matches[matches.length - 1];
 
+  // 从整个块中提取 <<NEEDS_HUMAN>> 和 <<END>> 之间的内容
+  const inner = match[0].replace(/^<<NEEDS_HUMAN>>/, "").replace(/<<END>>$/, "");
   // stream-json 模式下换行符被 JSON 转义为 \\n，归一化为真实换行符
-  const content = match[1].trim().replace(/\\n/g, "\n");
+  const content = inner.trim().replace(/\\n/g, "\n");
 
   // 尝试新格式: "1. 问题\n   - 选项\n2. 问题\n   - 选项"
   const items = parseQuestionItems(content);
